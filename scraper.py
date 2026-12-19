@@ -3,20 +3,17 @@ import pandas as pd
 import numpy as np
 import datetime
 import time
-import requests
 import sys
 import logging
-from requests.adapters import HTTPAdapter
-from urllib3.util.retry import Retry
+from curl_cffi import requests as cffi_requests
 
 # %% LOGGING CONFIGURATION
-# Set up professional logging format
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s | %(levelname)-8s | %(message)s',
     datefmt='%Y-%m-%d %H:%M:%S',
     handlers=[
-        logging.StreamHandler(sys.stdout) # Ensures GitHub Actions captures the output properly
+        logging.StreamHandler(sys.stdout)
     ]
 )
 logger = logging.getLogger(__name__)
@@ -26,35 +23,53 @@ OUTPUT_FILE = 'latest_nasdaq.csv'
 CURR_STR = 'USD'
 EXCHANGE_CACHE = {}
 
-# Configure a robust requests session ONLY for the Nasdaq CSV download
-nasdaq_session = requests.Session()
-retry = Retry(
-    total=5,
-    backoff_factor=2, 
-    status_forcelist=[429, 500, 502, 503, 504]
-)
-adapter = HTTPAdapter(max_retries=retry)
-nasdaq_session.mount('http://', adapter)
-nasdaq_session.mount('https://', adapter)
-
 # %% 1. DYNAMICALLY DOWNLOAD NASDAQ SCREENER DATA
-logger.info("Connecting to NASDAQ API to download latest stock screener data...")
-headers = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/114.0.0.0 Safari/537.36",
-    "Accept": "application/json, text/plain, */*"
-}
-nasdaq_url = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true"
+def fetch_nasdaq_screener(max_retries=4):
+    nasdaq_url = "https://api.nasdaq.com/api/screener/stocks?tableonly=true&limit=25&offset=0&download=true"
+    # Let curl_cffi supply the matching User-Agent for its Chrome TLS/HTTP2 fingerprint
+    headers = {
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Origin": "https://www.nasdaq.com",
+        "Referer": "https://www.nasdaq.com/",
+    }
+
+    with cffi_requests.Session(impersonate="chrome") as session:
+        for attempt in range(max_retries):
+            try:
+                logger.info(f"Connecting to NASDAQ API (attempt {attempt + 1}/{max_retries})...")
+                response = session.get(nasdaq_url, headers=headers, timeout=45)
+                response.raise_for_status()
+                rows = response.json()['data']['rows']
+                if rows:
+                    return pd.DataFrame(rows)
+                raise ValueError("NASDAQ API returned empty rows.")
+            except Exception as e:
+                wait_time = 2 ** (attempt + 1)
+                logger.warning(f"NASDAQ API attempt {attempt + 1} failed: {e}")
+                if attempt < max_retries - 1:
+                    logger.info(f"Retrying in {wait_time}s...")
+                    time.sleep(wait_time)
+
+    # Fallback if Akamai blocks/tarpits GitHub Actions runner IPs
+    logger.warning("NASDAQ API unreachable after retries. Falling back to GitHub US-Stock-Symbols mirror...")
+    all_rows = []
+    for exch in ("nasdaq", "nyse", "amex"):
+        mirror_url = f"https://raw.githubusercontent.com/rreichel3/US-Stock-Symbols/main/{exch}/{exch}_full_tickers.json"
+        resp = cffi_requests.get(mirror_url, timeout=30)
+        resp.raise_for_status()
+        all_rows.extend(resp.json())
+
+    df_mirror = pd.DataFrame(all_rows).drop_duplicates(subset=["symbol"], keep="first")
+    return df_mirror
 
 try:
-    response = nasdaq_session.get(nasdaq_url, headers=headers, timeout=15)
-    response.raise_for_status()
-    data = response.json()['data']['rows']
-    df = pd.DataFrame(data)
+    df = fetch_nasdaq_screener()
     logger.info(f"Successfully downloaded {len(df)} initial rows from NASDAQ.")
 except Exception as e:
-    logger.error(f"Failed to download NASDAQ list: {e}")
+    logger.error(f"Failed to download NASDAQ list from both primary and fallback sources: {e}")
     sys.exit(1)
-
+    
 # %% 2. CLEAN AND PREPARE DATA
 logger.info("Cleaning and formatting NASDAQ data...")
 df.rename(columns={'symbol': 'Symbol', 'marketCap': 'Market Cap', 'name': 'Name', 'industry': 'Industry'}, inplace=True)
